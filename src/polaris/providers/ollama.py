@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ._http import endpoint, map_http_status, map_transport_error
+from ._http import endpoint, map_http_status, map_transport_error, thaw_json
 from .base import (
     CompletionResult,
     JsonObject,
@@ -90,7 +90,7 @@ class OllamaProvider(Provider):
                 method,
                 endpoint(self.config.base_url, path),
                 headers=dict(self.config.headers),
-                json=body,
+                json=thaw_json(body) if body is not None else None,
             )
         except httpx.HTTPError as exc:
             map_transport_error(exc, operation)

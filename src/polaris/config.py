@@ -22,16 +22,19 @@ from pydantic import (
 )
 
 from .paths import PolarisPaths, default_paths
+from .providers.mlx import is_loopback_url
 
 NonEmpty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 Identifier = NonEmpty | int
 ProviderKind = Literal[
     "ollama",
+    "mlx_local",
     "openai_compatible",
     "azure_foundry",
     "foundry_router",
 ]
+McpSafetyName = Literal["read_only", "idempotent", "opaque_side_effect"]
 
 
 class StrictConfigModel(BaseModel):
@@ -72,6 +75,8 @@ class ProviderSpec(StrictConfigModel):
                 raise ValueError("Azure Entra authentication cannot use api_key_env")
         elif self.azure_auth is not None:
             raise ValueError("azure_auth is only valid for Foundry providers")
+        if self.kind == "mlx_local" and not is_loopback_url(str(self.base_url)):
+            raise ValueError("mlx_local provider requires a loopback base_url")
         if self.kind == "foundry_router" and self.api_mode != "responses":
             raise ValueError("foundry_router requires api_mode=responses")
         if len(set(self.aliases)) != len(self.aliases):
@@ -190,6 +195,74 @@ class ChannelsConfig(StrictConfigModel):
     slack: SlackConfig = Field(default_factory=SlackConfig)
 
 
+class McpServerSpec(StrictConfigModel):
+    name: NonEmpty
+    transport: Literal["stdio"] = "stdio"
+    command: tuple[NonEmpty, ...]
+    args: tuple[str, ...] = ()
+    env_allowlist: tuple[EnvName, ...] = ()
+    cwd: Path | None = None
+    timeout_seconds: float = Field(default=30.0, gt=0)
+    default_safety_class: McpSafetyName = "opaque_side_effect"
+    tool_safety_overrides: dict[NonEmpty, McpSafetyName] = Field(default_factory=dict)
+    enabled: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value) is None:
+            raise ValueError(f"invalid MCP server name: {value!r}")
+        return value
+
+    @field_validator("command")
+    @classmethod
+    def non_empty_command(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value:
+            raise ValueError("MCP server command must not be empty")
+        return value
+
+    @field_validator("cwd")
+    @classmethod
+    def absolute_cwd(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
+        expanded = value.expanduser()
+        if not expanded.is_absolute():
+            raise ValueError(f"MCP server cwd must be absolute: {value}")
+        return expanded.resolve()
+
+
+class McpConfig(StrictConfigModel):
+    servers: tuple[McpServerSpec, ...] = ()
+
+    @field_validator("servers")
+    @classmethod
+    def unique_server_names(cls, value: tuple[McpServerSpec, ...]) -> tuple[McpServerSpec, ...]:
+        names = [item.name for item in value]
+        if len(set(names)) != len(names):
+            raise ValueError("MCP server names must be unique")
+        return value
+
+
+class SkillsConfig(StrictConfigModel):
+    roots: tuple[Path, ...] = ()
+    allow_flagged: bool = False
+    verify_digest_on_run: bool = True
+
+    @field_validator("roots")
+    @classmethod
+    def absolute_roots(cls, roots: tuple[Path, ...]) -> tuple[Path, ...]:
+        result: list[Path] = []
+        for root in roots:
+            expanded = root.expanduser()
+            if not expanded.is_absolute():
+                raise ValueError(f"skill root must be absolute: {root}")
+            result.append(expanded.resolve())
+        if len(set(result)) != len(result):
+            raise ValueError("skill roots must be unique")
+        return tuple(result)
+
+
 class WorkerTemplate(StrictConfigModel):
     provider: NonEmpty
     role: NonEmpty
@@ -210,6 +283,8 @@ class AppConfig(StrictConfigModel):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     channels: ChannelsConfig = Field(default_factory=ChannelsConfig)
+    mcp: McpConfig = Field(default_factory=McpConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
     workers: tuple[WorkerTemplate, ...] = ()
     verifier: NonEmpty | None = None
     synthesizer: NonEmpty | None = None

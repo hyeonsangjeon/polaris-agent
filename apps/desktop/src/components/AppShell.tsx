@@ -84,7 +84,7 @@ export function AppShell({
           </button>
           <div className="build-id">
             <span>Local console</span>
-            <code>v0.2.0</code>
+            <code>v0.3.0</code>
           </div>
         </div>
       </aside>

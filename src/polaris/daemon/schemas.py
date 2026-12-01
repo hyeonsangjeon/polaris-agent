@@ -27,6 +27,7 @@ class SingleRunRequest(StrictSchema):
     schedule: bool = True
     profile_id: NonEmpty | None = None
     subject_key: NonEmpty | None = None
+    allowed_tools: list[NonEmpty] | None = None
 
 
 class WorkerRequest(StrictSchema):

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import NoReturn
+from collections.abc import Mapping
+from typing import Any, NoReturn
 
 import httpx
 
@@ -12,6 +13,15 @@ from .base import (
     ProviderRateLimitError,
     ProviderTransportError,
 )
+
+
+def thaw_json(value: Any) -> Any:
+    """Recursively convert frozen mappings/tuples to plain JSON-serializable containers."""
+    if isinstance(value, Mapping):
+        return {str(key): thaw_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [thaw_json(item) for item in value]
+    return value
 
 
 def endpoint(base_url: str, path: str) -> str:

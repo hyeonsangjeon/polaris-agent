@@ -6,6 +6,70 @@ versioning.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+Promotes Polaris Agent from alpha to **v0.3 beta** across the Python runtime,
+CLI, independent macOS Tauri console, Docker/NAS packaging, and CI/security
+workflows. Durability honesty is unchanged: Polaris never claims arbitrary
+exactly-once execution for opaque external side effects.
+
+### Added
+
+- Loopback-only Ollama and Apple Silicon MLX provider presets
+  (`ollama-llama3.2`, `ollama-qwen2.5-coder`, `ollama-mlx-qwen2.5`,
+  `mlx-qwen2.5-7b`, `mlx-llama3.2-3b`, `mlx-deepseek-r1-8b`), the fail-closed
+  `mlx_local` provider (`trust_env=False`, `/v1/models` doctor probe), and CLI
+  support via `polaris presets` and `polaris setup --preset <name>`.
+- Reproducible local LLM benchmark harness (`scripts/benchmarks/bench_local_llm.py`)
+  and honest Apple Silicon MLX guide (`docs/providers/mlx-benchmark.md`) with
+  explicit zero-fabrication policy and deterministic `--mock-server` CI checks.
+- Lightweight stdlib-only stdio MCP client/server bridge (`src/polaris/mcp/`)
+  and `polaris mcp serve` CLI. Discovered external MCP tools default fail-closed
+  to `opaque_side_effect`, inherit scrubbed env-name allowlists only, and pass
+  through Polaris's SQLite journal and approval boundary.
+- `SKILL.md` parser, `ThreatScanner` guardrails, raw-byte SHA-256 pinning,
+  fail-closed tool narrowing, `SchedulerEngine` bridge (`src/polaris/skills/`),
+  `polaris skills list/inspect/run/schedule` CLI, and `examples/skills/daily-repo-audit/SKILL.md`.
+- Reproducible real `kill -9` crash-recovery + fail-closed approval-gate demo
+  recorder (`scripts/demo/record_crash_recovery_demo.py`), lightweight demo GIF
+  (`docs/assets/crash-recovery-demo.gif`), and automated media-size/frame guard
+  tests.
+- One-command 60-second NAS bootstrap helper (`deploy/docker/init-nas.sh`),
+  updated NAS quickstart, and Zero-Telemetry / v0.3 Beta README badges.
+
+### Changed
+
+- Upgraded package status from Alpha to Beta (`0.3.0`) across `pyproject.toml`,
+  `src/polaris`, `apps/desktop`, Tauri bundle metadata, `CITATION.cff`,
+  `SECURITY.md`, `README.md`, and `docs/korean/README.md`.
+- Fixed `.github/dependabot.yml` (`pip` → `uv`) so future Python dependency
+  updates regenerate `uv.lock` cleanly; added ignore rules for breaking major
+  desktop npm bumps and Python 3.14 Docker bumps until supported in CI.
+- Upgraded GitHub Actions in CI, CodeQL, and Release workflows
+  (`codeql-action@v4`, `docker/bake-action@v7`, `download-artifact@v8`,
+  `dependency-review-action@v5`, `attest-build-provenance@v4`) and bumped the
+  Docker builder `uv` image from `0.8.17` to `0.12.23`.
+- Replaced stale v0.2 systemd copy in `LaunchdServiceManager` and fixed the
+  stale scheduler outbound allowlist wording in `docs/security.md` to match the
+  actual channel allowlist revalidation behavior.
+
+### Fixed
+
+- Recursively thawed frozen `MappingProxyType` / tuple payloads in provider HTTP
+  requests (`OllamaProvider`, `OpenAICompatibleProvider`, `MLXLocalProvider`) so
+  resuming an interrupted model step with persisted tool schemas no longer fails
+  JSON serialization.
+
+### Security
+
+- `mlx_local` rejects non-loopback URLs, embedded credentials, query/fragment
+  strings, and proxy environment variables (`trust_env=False`).
+- External stdio MCP tools require human approval by default
+  (`opaque_side_effect`), and `polaris mcp serve` disables approval decisions
+  unless `--allow-approvals` is explicitly passed.
+- Scheduled `SKILL.md` runs verify pinned SHA-256 digests before execution when
+  `skills.verify_digest_on_run` is enabled.
+
 ## [0.2.0] - 2026-07-11
 
 ### Added
@@ -68,6 +132,7 @@ versioning.
   Tauri macOS console, and Docker Compose deployment surfaces.
 - Ollama and Foundry provider contracts with API-key and Entra authentication.
 
-[Unreleased]: https://github.com/hyeonsangjeon/polaris-agent/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hyeonsangjeon/polaris-agent/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hyeonsangjeon/polaris-agent/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hyeonsangjeon/polaris-agent/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/hyeonsangjeon/polaris-agent/releases/tag/v0.1.0

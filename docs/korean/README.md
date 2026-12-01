@@ -1,12 +1,19 @@
 # Polaris Agent 한국어 안내
 
+![kill -9 강제 종료 후 SQLite WAL 자동 복구 및 승인 게이트 데모](../assets/crash-recovery-demo.gif)
+
+*[`scripts/demo/record_crash_recovery_demo.py`](../../scripts/demo/record_crash_recovery_demo.py)로 실제 녹화: 데몬 `kill -9` 강제 종료 → 커밋된 단계 재실행 없는 SQLite WAL 자동 복구 및 실패-닫힘(fail-closed) CLI/Telegram 승인 게이트.*
+
 Polaris Agent는 프로세스 종료·절전·재부팅 이후에도 **복구 판단을 기록하고
 검사할 수 있게 하는 로컬 우선 에이전트 런타임**입니다. Python CLI
-`polaris`, 데몬 `polarisd`, 독립적인 Tauri macOS 운영 콘솔을 제공합니다.
+`polaris`, 데몬 `polarisd`, 독립적인 Tauri macOS 운영 콘솔을 제공하며,
+분석·크래시 리포트·사용 핑을 어디에도 보내지 않는 **무텔레메트리(Zero
+telemetry)** 설계를 유지합니다.
 
-> 현재 알파 버전입니다. 임의의 외부 작업에 대한 exactly-once를 보장하지
-> 않습니다. 실행 여부를 확인할 수 없는 셸/원격 부작용은 자동 재시도하지
-> 않고 `uncertain` 상태로 멈춰 승인을 기다립니다.
+> **v0.3 베타:** 먼저 일회성 작업 공간에서 검증하세요. 임의의 외부 부작용에
+> 대한 exactly-once를 보장하지 않습니다. 실행 여부를 확인할 수 없는 셸·외부
+> MCP·원격 부작용은 자동 재시도하지 않고 `uncertain` 상태로 멈춰 운영자 승인을
+> 기다립니다.
 
 [English README](../../README.md) ·
 [내구성 계약](../durability.md) ·
@@ -97,9 +104,84 @@ uv run polaris replay RUN_ID
 `replay`는 기록된 결과와 해시 산출물을 읽을 뿐 모델/도구를 다시 호출하지
 않습니다. 새 실행은 비용과 부작용이 생길 수 있는 rerun입니다.
 
+## Ollama / Apple Silicon MLX 루프백 프리셋 & 벤치마크 하네스
+
+Ollama와 Apple Silicon `mlx_lm.server`용 내장 루프백 프리셋을 조회하고 바로
+설정할 수 있습니다.
+
+```bash
+uv run polaris presets
+uv run polaris setup --preset mlx-qwen2.5-7b --root "$PWD"
+```
+
+- **`mlx_local` 루프백 전용 정책:** 비루프백 URL, 자격 증명 포함 URL,
+  쿼리/프래그먼트는 생성 시점에 실패-닫힘으로 거부하며 `trust_env=False`로
+  프록시 환경변수 우회를 차단합니다. `polaris doctor`는 `/v1/models`로 서버와
+  모델 가용성을 확인합니다.
+- **추정치·가공 수치 없음:** 이 저장소에는 가공되거나 추정된 tok/s·지연
+  시간·메모리 수치를 싣지 않습니다. 실제 Apple Silicon 성능은
+  [`scripts/benchmarks/bench_local_llm.py`](../../scripts/benchmarks/bench_local_llm.py)로
+  로컬 장비에서 직접 측정하세요(`--mock-server`는 실제 모델 성능이 아닌 CI
+  하네스 회귀 검증 전용).
+
+자세한 프리셋 표와 실행 방법은
+[Ollama & Apple Silicon MLX 프리셋·벤치마크 가이드](../providers/mlx-benchmark.md)를
+참고하세요.
+
+## 실패-닫힘 stdio MCP 브리지 & `SKILL.md` 예약 실행
+
+Polaris v0.3은 외부 stdio MCP 도구와 파일 기반 `SKILL.md` 워크플로를 동일한
+SQLite 저널과 승인 경계 안에서 실행합니다.
+
+- **stdio MCP 브리지 (`polaris mcp serve`):** 설정된 루트 범위의 Polaris 도구를
+  stdio로 노출하며 승인 결정 노출은 `--allow-approvals`를 명시하기 전까지
+  비활성화됩니다. `mcp.servers`로 연결한 외부 stdio MCP 서버는 명시적 환경변수
+  allowlist만 전달받고, 가져온 모든 외부 도구는 기본 `opaque_side_effect`로
+  분류되어 운영자 승인 없이 실행되지 않습니다.
+- **`SKILL.md` 워크플로:** 표준 라이브러리 전용 프런트매터 파서(PyYAML
+  불필요), 실패-닫힘 `ThreatScanner` 위협 스캔, 예약 실행 전 원본 바이트
+  SHA-256 핀 검증, 권한 확장을 막는 narrow-only `allowed_tools` 축소를
+  적용합니다.
+
+```bash
+uv run polaris mcp serve
+uv run polaris skills list --root examples/skills
+uv run polaris skills inspect examples/skills/daily-repo-audit/SKILL.md
+uv run polaris skills run examples/skills/daily-repo-audit/SKILL.md
+uv run polaris skills schedule examples/skills/daily-repo-audit/SKILL.md
+```
+
+자세한 명세는 [MCP 브리지 & SKILL.md 가이드](../mcp-and-skills.md)와
+[`examples/skills/daily-repo-audit/SKILL.md`](../../examples/skills/daily-repo-audit/SKILL.md)를
+참고하세요.
+
+## 60초 NAS `docker compose up` & 무텔레메트리
+
+단일 스크립트로 로컬 상태 디렉터리, 예제 설정, `0600` Bearer 토큰, 빈 `0600`
+시크릿 파일을 초기화한 뒤 읽기 전용 비특권 컨테이너로 실행합니다.
+
+```bash
+./deploy/docker/init-nas.sh
+docker compose -f compose.yaml -f deploy/docker/compose.secrets.yaml up -d
+curl -fsS http://127.0.0.1:8765/health
+```
+
+- **무텔레메트리(Zero telemetry):** 분석 데이터, 크래시 리포트, 사용 핑을
+  외부로 전혀 전송하지 않습니다.
+- **로컬 SQLite 유지:** `.polaris-data`(`journal.sqlite3`)는 반드시 로컬
+  호스트/컨테이너 스토리지에 두고 SMB/NFS에 올리지 마세요. NAS 공유는 암호화
+  백업 및 내보내기용 `/exports`에만 마운트합니다. Linux NAS에서는 `up -d` 전에
+  `POLARIS_UID=$(id -u)`와 `POLARIS_GID=$(id -g)`를 설정하세요.
+
+스크립트와 상세 옵션은 [`deploy/docker/init-nas.sh`](../../deploy/docker/init-nas.sh)와
+[Docker 및 NAS 배포 가이드](../../deploy/docker/README.md)를 참고하세요.
+
 ## 다음 문서
 
 - [Ollama 설정, context/tool probe, 오프라인 프로필](../providers/ollama.md)
+- [Ollama & Apple Silicon MLX 프리셋·벤치마크 가이드](../providers/mlx-benchmark.md)
+- [MCP 브리지 & SKILL.md 워크플로](../mcp-and-skills.md)
 - [Foundry Model Router 설정](../providers/foundry-model-router.md)
+- [Docker 및 NAS 배포 가이드](../../deploy/docker/README.md)
 - [아키텍처](../architecture.md)
 - [기여 방법](../../CONTRIBUTING.md)

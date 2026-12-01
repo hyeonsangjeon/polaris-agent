@@ -30,16 +30,26 @@ from .base import (
     Usage,
 )
 from .foundry_router import FoundryModelRouterProvider
+from .mlx import MLXLocalProvider, ProviderProbe, is_loopback_url
 from .ollama import OllamaProvider
 from .openai_compatible import OpenAICompatibleProvider
+from .presets import (
+    LOCAL_PROVIDER_PRESETS,
+    ProviderPreset,
+    get_preset,
+    list_presets,
+    preset_to_provider_dict,
+)
 
 __all__ = [
     "COGNITIVE_SERVICES_SCOPE",
     "DEFAULT_ENTRA_SCOPE",
+    "LOCAL_PROVIDER_PRESETS",
     "AzureFoundryProvider",
     "CompletionResult",
     "EntraIdentityConfig",
     "FoundryModelRouterProvider",
+    "MLXLocalProvider",
     "Message",
     "OfflineViolation",
     "OllamaProvider",
@@ -51,6 +61,8 @@ __all__ = [
     "ProviderConfig",
     "ProviderConfigurationError",
     "ProviderError",
+    "ProviderPreset",
+    "ProviderProbe",
     "ProviderProfile",
     "ProviderProtocolError",
     "ProviderRateLimitError",
@@ -60,6 +72,10 @@ __all__ = [
     "Usage",
     "build_credential",
     "build_token_provider",
+    "get_preset",
     "has_azure_identity_installed",
+    "is_loopback_url",
+    "list_presets",
+    "preset_to_provider_dict",
     "reset_credential_cache",
 ]

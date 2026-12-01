@@ -63,7 +63,8 @@ class LaunchdServiceManager:
         if platform_system() != "Darwin":
             raise UnsupportedServicePlatformError(
                 "daemon service management is unsupported on this platform; "
-                "systemd support is planned for v0.2"
+                "systemd user service management is not yet built in; "
+                "run polarisd directly or via Docker Compose"
             )
         self.data_dir = data_dir.expanduser().resolve()
         self.config_file = (

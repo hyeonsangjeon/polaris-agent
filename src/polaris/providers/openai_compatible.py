@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from ._http import endpoint, map_http_status, map_transport_error
+from ._http import endpoint, map_http_status, map_transport_error, thaw_json
 from .base import (
     CompletionResult,
     JsonObject,
@@ -191,7 +191,7 @@ class OpenAICompatibleProvider(Provider):
                 method,
                 endpoint(self.config.base_url, path),
                 headers=headers,
-                json=json_body,
+                json=thaw_json(json_body) if json_body is not None else None,
             )
         except httpx.HTTPError as exc:
             map_transport_error(exc, operation)

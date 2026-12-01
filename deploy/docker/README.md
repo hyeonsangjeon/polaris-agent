@@ -4,6 +4,23 @@ Polaris runs as an unprivileged user with a read-only root filesystem. The API i
 `127.0.0.1:8765` by default. Set `POLARIS_BIND_ADDRESS` only when another trusted host must reach
 it; remote binds still require the bearer token.
 
+## 60-Second NAS Quickstart
+
+From the repository root, initialize local state directories, the example config, a private
+`0600` bearer token, and an empty `0600` runtime secrets file, then start Polaris and verify
+health:
+
+```sh
+./deploy/docker/init-nas.sh
+docker compose -f compose.yaml -f deploy/docker/compose.secrets.yaml up -d
+curl -fsS http://127.0.0.1:8765/health
+```
+
+On Linux NAS hosts, export `POLARIS_UID=$(id -u)` and `POLARIS_GID=$(id -g)` before running
+`docker compose ... up -d` so the unprivileged container user matches host ownership. Keep
+`.polaris-data` on local storage and mount only `/exports` (or optionally `/workspace`) to a
+NAS share.
+
 ## Required local paths
 
 Create the state, workspace, and export directories before starting:
