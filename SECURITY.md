@@ -2,13 +2,13 @@
 
 ## Supported versions
 
-Polaris is alpha software. Security fixes are applied to the latest release and
-the default branch only.
+Polaris is v0.3 beta software. Security fixes are applied to the latest `0.3.x`
+beta release and the default branch only.
 
 | Version | Supported |
 |---|---|
-| Latest release | Yes |
-| Older versions | No |
+| `0.3.x` (beta) | Yes |
+| `< 0.3.0` (alpha) | No |
 
 ## Report a vulnerability
 
@@ -20,7 +20,7 @@ vulnerability.
 Include the affected version, impact, reproduction steps, and any proposed
 mitigation. Remove API keys, bearer tokens, prompts, file contents, and personal
 data. Response and remediation timing depends on severity and maintainer
-availability during the alpha.
+availability during the beta.
 
 ## Security model
 

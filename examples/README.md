@@ -4,8 +4,16 @@ These files are secret-free starting points:
 
 - [`config.ollama.json`](config.ollama.json): loopback Ollama and strict offline
   policy.
+- [`config.mlx-local.json`](config.mlx-local.json): loopback Apple Silicon
+  `mlx_local` ensemble with strict offline policy.
+- [`config.ollama-mlx-hybrid.json`](config.ollama-mlx-hybrid.json): loopback
+  hybrid Ollama + Apple Silicon `mlx_local` ensemble.
 - [`config.ollama-harness.json`](config.ollama-harness.json): Ollama with memory
   and scheduler enabled and remote channels disabled.
+- [`config.mcp-skills.json`](config.mcp-skills.json): Ollama with memory,
+  scheduler, fail-closed stdio MCP bridge, and SHA-256-pinned `SKILL.md` roots.
+- [`skills/README.md`](skills/README.md): example `SKILL.md` workflows,
+  including [`skills/daily-repo-audit/SKILL.md`](skills/daily-repo-audit/SKILL.md).
 - [`config.telegram.json`](config.telegram.json): allowlisted Telegram long
   polling with a `TELEGRAM_BOT_TOKEN` reference.
 - [`config.slack.json`](config.slack.json): allowlisted Slack Socket Mode with

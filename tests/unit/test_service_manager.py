@@ -165,7 +165,13 @@ def test_launchctl_failures_and_linux_are_explicit(tmp_path: Path) -> None:
     with pytest.raises(ServiceManagerError, match="permission denied"):
         manager(tmp_path, runner).install()
 
-    with pytest.raises(UnsupportedServicePlatformError, match="systemd"):
+    with pytest.raises(
+        UnsupportedServicePlatformError,
+        match=(
+            "systemd user service management is not yet built in; "
+            "run polarisd directly or via Docker Compose"
+        ),
+    ):
         LaunchdServiceManager(
             data_dir=tmp_path,
             platform_system=lambda: "Linux",

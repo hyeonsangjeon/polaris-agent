@@ -167,6 +167,7 @@ def create_app(service: AgentService, api_token: str) -> FastAPI:
             schedule=body.schedule,
             profile_id=body.profile_id,
             subject_key=body.subject_key,
+            allowed_tools=body.allowed_tools,
         )
         return _run_response(run)
 

@@ -86,6 +86,7 @@ class RuntimeConfig:
     memory_context: str | None = None
     memory_scope: Mapping[str, str] | None = None
     memory_snapshot_hash: str | None = None
+    allowed_tools: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.max_iterations <= 0:
@@ -111,6 +112,11 @@ class RuntimeConfig:
             object.__setattr__(self, "memory_scope", MappingProxyType(scope))
         if self.memory_snapshot_hash is not None and not self.memory_snapshot_hash:
             raise ValueError("memory_snapshot_hash must not be empty")
+        if self.allowed_tools is not None:
+            normalized_tools = tuple(str(name) for name in self.allowed_tools)
+            if any(not item.strip() for item in normalized_tools):
+                raise ValueError("allowed_tools entries must be non-empty strings")
+            object.__setattr__(self, "allowed_tools", normalized_tools)
 
     @property
     def token_reservation(self) -> int:
@@ -187,6 +193,11 @@ class AgentRuntime:
             "memory_context": self.config.memory_context,
             "memory_scope": self.config.memory_scope,
             "memory_snapshot_hash": self.config.memory_snapshot_hash,
+            **(
+                {"allowed_tools": list(self.config.allowed_tools)}
+                if self.config.allowed_tools is not None
+                else {}
+            ),
         }
         return self.journal.create_run(
             mode,

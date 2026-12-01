@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -28,12 +29,22 @@ from ..config import (
 )
 from ..daemon.main import serve as serve_daemon
 from ..daemon.service_manager import LaunchdServiceManager, ServiceManagerError
+from ..mcp import PolarisMcpServer
 from ..paths import default_paths
+from ..providers.presets import get_preset, list_presets, preset_to_provider_dict
 from ..secrets import (
     SecretsFile,
     SecretsFileError,
     runtime_environment,
     validate_secret_name,
+)
+from ..service import AgentService
+from ..skills import (
+    SkillDefinition,
+    SkillLoadError,
+    build_skill_job_payload,
+    discover_skills,
+    load_skill,
 )
 from .client import DaemonClient, DaemonClientError, read_token
 
@@ -43,6 +54,11 @@ backup_app = typer.Typer(add_completion=False, help="Export or restore encrypted
 memory_app = typer.Typer(add_completion=False, help="Manage scope-isolated curated memory.")
 cron_app = typer.Typer(add_completion=False, help="Manage durable scheduled jobs.")
 channels_app = typer.Typer(add_completion=False, help="Inspect private channel delivery.")
+mcp_app = typer.Typer(add_completion=False, help="Run the fail-closed stdio MCP server bridge.")
+skills_app = typer.Typer(
+    add_completion=False,
+    help="Inspect, execute, and schedule SKILL.md workflows.",
+)
 secrets_app = typer.Typer(
     add_completion=False,
     help=(
@@ -55,6 +71,8 @@ app.add_typer(backup_app, name="backup")
 app.add_typer(memory_app, name="memory")
 app.add_typer(cron_app, name="cron")
 app.add_typer(channels_app, name="channels")
+app.add_typer(mcp_app, name="mcp")
+app.add_typer(skills_app, name="skills")
 app.add_typer(secrets_app, name="secrets")
 console = Console()
 _TERMINAL = {"completed", "failed", "cancelled"}
@@ -112,10 +130,57 @@ def _fail(exc: Exception) -> None:
 
 
 @app.command()
+def presets(
+    family: str | None = typer.Option(
+        None,
+        "--family",
+        help="Filter presets by family ('ollama' or 'mlx').",
+    ),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    try:
+        items = list_presets(family)
+    except ValueError as exc:
+        _fail(exc)
+        return
+    serialized = [
+        {
+            "name": preset.name,
+            "family": preset.family,
+            "kind": preset.kind,
+            "model": preset.model,
+            "base_url": preset.base_url,
+            "apple_silicon_only": preset.apple_silicon_only,
+            "aliases": list(preset.aliases),
+            "description": preset.description,
+        }
+        for preset in items
+    ]
+    if json_output:
+        _emit(serialized, True)
+        return
+    table = Table("Preset", "Family", "Kind", "Model", "Base URL")
+    for item in items:
+        table.add_row(item.name, item.family, item.kind, item.model, item.base_url)
+    console.print(table)
+
+
+@app.command()
 def setup(
     config_file: Path | None = typer.Option(None, "--config", dir_okay=False),
     data_dir: Path | None = typer.Option(None, "--data-dir", file_okay=False),
     root: Path = typer.Option(Path.cwd(), "--root", exists=True, file_okay=False),
+    preset: str | None = typer.Option(
+        None,
+        "--preset",
+        help="Loopback Ollama or Apple Silicon MLX preset (see 'polaris presets').",
+    ),
+    model: str | None = typer.Option(None, "--model", help="Override preset model name."),
+    base_url: str | None = typer.Option(
+        None,
+        "--base-url",
+        help="Override loopback provider URL.",
+    ),
     force: bool = typer.Option(False, "--force"),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -125,17 +190,31 @@ def setup(
     if destination.exists() and not force:
         _fail(RuntimeError(f"configuration already exists at {destination}; use --force"))
     token_file = selected_data / "api-token"
-    config = AppConfig(
-        data_dir=selected_data,
-        providers={
-            "ollama": ProviderSpec.model_validate(
+    provider_name = "ollama"
+    try:
+        if preset is not None:
+            selected_preset = get_preset(preset)
+            provider_name = "mlx" if selected_preset.family == "mlx" else "ollama"
+            provider_dict = preset_to_provider_dict(
+                selected_preset,
+                model_override=model,
+                base_url_override=base_url,
+            )
+            provider_spec = ProviderSpec.model_validate(provider_dict)
+        else:
+            provider_spec = ProviderSpec.model_validate(
                 {
                     "kind": "ollama",
-                    "model": "llama3.2",
-                    "base_url": "http://127.0.0.1:11434",
+                    "model": model or "llama3.2",
+                    "base_url": base_url or "http://127.0.0.1:11434",
                 }
             )
-        },
+    except (KeyError, ValueError) as exc:
+        _fail(exc)
+        return
+    config = AppConfig(
+        data_dir=selected_data,
+        providers={provider_name: provider_spec},
         tools=ToolConfig(roots=(root.expanduser().resolve(),)),
         daemon=DaemonConfig(token_file=token_file),
     )
@@ -150,7 +229,13 @@ def setup(
     os.chmod(token_file, 0o600)
     save_config(config, destination)
     _emit(
-        {"configured": True, "config_file": str(destination), "data_dir": str(selected_data)},
+        {
+            "configured": True,
+            "config_file": str(destination),
+            "data_dir": str(selected_data),
+            "provider": provider_name,
+            "preset": preset or "ollama-llama3.2",
+        },
         json_output,
     )
 
@@ -1052,6 +1137,329 @@ def channels_retry(
         payload={"note": note},
         json_output=json_output,
     )
+
+
+def _serialize_skill(skill: SkillDefinition) -> dict[str, Any]:
+    return {
+        "name": skill.name,
+        "description": skill.description,
+        "source_path": str(skill.source_path),
+        "sha256": skill.sha256,
+        "provider": skill.provider,
+        "mode": skill.mode,
+        "allowed_tools": list(skill.allowed_tools),
+        "mcp_servers": list(skill.mcp_servers),
+        "call_limit": skill.call_limit,
+        "token_limit": skill.token_limit,
+        "require_approval": skill.require_approval,
+        "schedule": (
+            {
+                "kind": skill.schedule.kind,
+                "expression": skill.schedule.expression,
+                "timezone": skill.schedule.timezone,
+                "catchup_policy": skill.schedule.catchup_policy,
+                "max_catchup": skill.schedule.max_catchup,
+            }
+            if skill.schedule is not None
+            else None
+        ),
+        "tags": list(skill.tags),
+    }
+
+
+def _configured_skill_secrets(config: AppConfig) -> tuple[str, ...]:
+    try:
+        env = runtime_environment(_runtime_secrets_path(config))
+    except SecretsFileError:
+        env = dict(os.environ)
+    names = [
+        spec.api_key_env
+        for spec in config.providers.values()
+        if spec.api_key_env is not None
+    ]
+    for channel_env in (
+        config.channels.telegram.token_env,
+        config.channels.slack.bot_token_env,
+        config.channels.slack.app_token_env,
+        config.daemon.api_token_env,
+    ):
+        if channel_env is not None:
+            names.append(channel_env)
+    values = [
+        secret
+        for name in names
+        if (secret := secret_from_env(name, env)) is not None
+    ]
+    try:
+        token = read_token(config.paths.token_file)
+    except DaemonClientError:
+        token = None
+    if token:
+        values.append(token)
+    return tuple(values)
+
+
+def _resolve_skill_target(state: State, target: str) -> SkillDefinition:
+    secrets_values = _configured_skill_secrets(state.config)
+    candidate = Path(target).expanduser()
+    if candidate.is_file():
+        return load_skill(
+            candidate,
+            allow_flagged=state.config.skills.allow_flagged,
+            configured_secrets=secrets_values,
+        )
+    if candidate.is_dir() and (candidate / "SKILL.md").is_file():
+        return load_skill(
+            candidate / "SKILL.md",
+            allow_flagged=state.config.skills.allow_flagged,
+            configured_secrets=secrets_values,
+        )
+    roots = tuple(root for root in state.config.skills.roots if root.exists())
+    if roots:
+        discovered = discover_skills(
+            roots,
+            allow_flagged=state.config.skills.allow_flagged,
+            configured_secrets=secrets_values,
+        )
+        for item in discovered:
+            if item.name == target.strip():
+                return item
+    raise SkillLoadError(f"skill file or configured skill name not found: {target!r}")
+
+
+@mcp_app.command("serve")
+def mcp_serve(
+    ctx: typer.Context,
+    allow_approvals: bool = typer.Option(
+        False,
+        "--allow-approvals",
+        help="Opt in to exposing polaris_decide_approval over stdio MCP (disabled by default).",
+    ),
+) -> None:
+    state = _state(ctx)
+    try:
+        env = runtime_environment(_runtime_secrets_path(state.config))
+    except SecretsFileError as exc:
+        _fail(exc)
+        return
+
+    async def _run_server() -> None:
+        # Bridge mode intentionally skips background scheduler, remote channels,
+        # auto-recovery, and recursive MCP client spawning so it can run safely
+        # alongside polarisd without polling conflicts or spawn loops.
+        service = AgentService(state.config, env=env)
+        try:
+            server = PolarisMcpServer(
+                service,
+                allow_approvals=allow_approvals,
+                list_skills=lambda: [_serialize_skill(item) for item in service.list_skills()],
+            )
+            await server.serve_stdio()
+        finally:
+            await service.close()
+
+    try:
+        asyncio.run(_run_server())
+    except KeyboardInterrupt:
+        return
+    except Exception as exc:
+        _fail(exc)
+
+
+@skills_app.command("list")
+def skills_list(
+    ctx: typer.Context,
+    root: list[Path] | None = typer.Option(
+        None,
+        "--root",
+        help="Skill root directory (defaults to configured skills.roots).",
+    ),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    state = _state(ctx)
+    roots = tuple(root) if root else state.config.skills.roots
+    try:
+        items = (
+            discover_skills(
+                roots,
+                allow_flagged=state.config.skills.allow_flagged,
+                configured_secrets=_configured_skill_secrets(state.config),
+            )
+            if roots
+            else ()
+        )
+    except SkillLoadError as exc:
+        _fail(exc)
+        return
+    if json_output:
+        _emit([_serialize_skill(item) for item in items], True)
+        return
+    table = Table("Skill", "Mode", "Schedule", "SHA-256", "Path")
+    for item in items:
+        sched = (
+            f"{item.schedule.kind}:{item.schedule.expression} ({item.schedule.timezone})"
+            if item.schedule is not None
+            else "-"
+        )
+        table.add_row(item.name, item.mode, sched, item.sha256[:12], str(item.source_path))
+    console.print(table)
+
+
+@skills_app.command("inspect")
+def skills_inspect(
+    ctx: typer.Context,
+    target: str = typer.Argument(..., help="Path to SKILL.md or configured skill name."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    state = _state(ctx)
+    try:
+        skill = _resolve_skill_target(state, target)
+    except SkillLoadError as exc:
+        _fail(exc)
+        return
+    _emit(_serialize_skill(skill), json_output)
+
+
+@skills_app.command("run")
+def skills_run(
+    ctx: typer.Context,
+    target: str = typer.Argument(..., help="Path to SKILL.md or configured skill name."),
+    provider: str | None = typer.Option(None, "--provider"),
+    extra_input: str | None = typer.Option(None, "--input"),
+    wait: bool = typer.Option(False, "--wait"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    state = _state(ctx)
+    try:
+        skill = _resolve_skill_target(state, target)
+        prompt = skill.render_prompt(extra_input=extra_input)
+        budget = {
+            "call_limit": skill.call_limit,
+            "token_limit": skill.token_limit,
+        }
+        with state.client() as client:
+            if skill.mode == "fanout":
+                if (
+                    not state.config.workers
+                    or state.config.verifier is None
+                    or state.config.synthesizer is None
+                ):
+                    raise SkillLoadError(
+                        "fan-out skill requires configured workers, verifier, and synthesizer"
+                    )
+                fanout_payload: dict[str, Any] = {
+                    "question": prompt,
+                    "workers": [
+                        {
+                            "id": f"worker-{index}",
+                            "provider": provider or worker.provider,
+                            "role": worker.role,
+                            "instructions": worker.instructions,
+                        }
+                        for index, worker in enumerate(state.config.workers, start=1)
+                    ],
+                    "verifier": provider or state.config.verifier,
+                    "synthesizer": provider or state.config.synthesizer,
+                    "budget": budget,
+                }
+                result = client.request("POST", "/v1/runs/fanout", json=fanout_payload)
+            else:
+                payload: dict[str, Any] = {
+                    "prompt": prompt,
+                    "provider": provider or skill.provider,
+                    "budget": budget,
+                }
+                if skill.allowed_tools:
+                    payload["allowed_tools"] = list(skill.allowed_tools)
+                result = client.request("POST", "/v1/runs/single", json=payload)
+            if wait:
+                result = _wait(client, str(result["id"]))
+                if result.get("status") == "completed":
+                    result["replay"] = client.request("GET", f"/v1/runs/{result['id']}/replay")
+        _emit(result, json_output)
+        if isinstance(result, dict) and result.get("status") in {"failed", "cancelled"}:
+            raise typer.Exit(1)
+    except (SkillLoadError, DaemonClientError) as exc:
+        _fail(exc)
+
+
+@skills_app.command("schedule")
+def skills_schedule(
+    ctx: typer.Context,
+    target: str = typer.Argument(..., help="Path to SKILL.md or configured skill name."),
+    name: str | None = typer.Option(None, "--name"),
+    cron: str | None = typer.Option(None, "--cron"),
+    interval_seconds: float | None = typer.Option(None, "--interval"),
+    once_at: str | None = typer.Option(None, "--once"),
+    timezone: str | None = typer.Option(None, "--timezone"),
+    provider: str | None = typer.Option(None, "--provider"),
+    extra_input: str | None = typer.Option(None, "--input"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    state = _state(ctx)
+    try:
+        skill = _resolve_skill_target(state, target)
+        if sum(item is not None for item in (cron, interval_seconds, once_at)) > 1:
+            raise SkillLoadError("specify at most one of --cron, --interval, or --once")
+        tz = timezone or (skill.schedule.timezone if skill.schedule is not None else "UTC")
+        schedule_body: dict[str, Any]
+        if cron is not None:
+            schedule_body = {"kind": "cron", "cron": cron, "timezone": tz}
+        elif interval_seconds is not None:
+            schedule_body = {
+                "kind": "interval",
+                "interval_seconds": interval_seconds,
+                "timezone": tz,
+            }
+        elif once_at is not None:
+            schedule_body = {"kind": "once", "once_at": once_at, "timezone": tz}
+        elif skill.schedule is not None:
+            if skill.schedule.kind == "cron":
+                schedule_body = {
+                    "kind": "cron",
+                    "cron": str(skill.schedule.expression),
+                    "timezone": tz,
+                }
+            elif skill.schedule.kind == "interval":
+                schedule_body = {
+                    "kind": "interval",
+                    "interval_seconds": float(skill.schedule.expression),
+                    "timezone": tz,
+                }
+            else:
+                schedule_body = {
+                    "kind": "once",
+                    "once_at": str(skill.schedule.expression),
+                    "timezone": tz,
+                }
+        else:
+            raise SkillLoadError(
+                f"skill {skill.name!r} defines no schedule; pass --cron, --interval, or --once"
+            )
+        job_payload = build_skill_job_payload(
+            skill,
+            provider_override=provider,
+            extra_input=extra_input,
+        )
+        body = {
+            "name": name or f"skill:{skill.name}",
+            "schedule": schedule_body,
+            "payload": {
+                "mode": job_payload.mode,
+                "request": dict(job_payload.request),
+                "delivery": dict(job_payload.delivery) if job_payload.delivery else None,
+            },
+            "catchup_policy": (
+                skill.schedule.catchup_policy if skill.schedule is not None else "bounded"
+            ),
+            "max_catchup": skill.schedule.max_catchup if skill.schedule is not None else 3,
+            "grace_seconds": 0,
+        }
+        with state.client() as client:
+            result = client.request("POST", "/v1/jobs", json=body)
+        _emit(result, json_output)
+    except (SkillLoadError, DaemonClientError) as exc:
+        _fail(exc)
 
 
 def _simple_request(

@@ -10,6 +10,7 @@ from polaris.providers import (
     AzureFoundryProvider,
     EntraIdentityConfig,
     FoundryModelRouterProvider,
+    MLXLocalProvider,
     OllamaProvider,
     OpenAICompatibleProvider,
     Provider,
@@ -52,6 +53,15 @@ def create_provider(
     )
     if spec.kind == "ollama":
         return OllamaProvider(config, transport=transport)
+    if spec.kind == "mlx_local":
+        async def mlx_auth_headers() -> dict[str, str]:
+            return {"Authorization": f"Bearer {secret}"} if secret else {}
+
+        return MLXLocalProvider(
+            config,
+            transport=transport,
+            header_provider=mlx_auth_headers if secret else None,
+        )
     if spec.kind == "openai_compatible":
         async def auth_headers() -> dict[str, str]:
             return {"Authorization": f"Bearer {secret}"} if secret else {}

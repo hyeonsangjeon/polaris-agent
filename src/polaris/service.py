@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any, TypedDict
 
 from polaris.artifacts import ArtifactStore
@@ -30,6 +31,8 @@ from polaris.journal import (
     SafetyClass,
     StepStatus,
 )
+from polaris.mcp.bridge import McpToolBridge
+from polaris.mcp.client import McpStdioClient, McpStdioClientConfig
 from polaris.memory import (
     MemoryEntry,
     MemoryHit,
@@ -53,7 +56,9 @@ from polaris.scheduler import (
     SchedulerStore,
     ScheduleSpec,
 )
+from polaris.skills import SkillDefinition, discover_skills, verify_skill_digest
 from polaris.tools import ToolRegistry
+from polaris.tools.registry import SafetyClass as ToolSafetyClass
 
 from .config import AppConfig, secret_from_env
 from .factory import build_tools, create_providers
@@ -118,6 +123,7 @@ class AgentService:
         ]
         if api_token:
             scanner_secrets.append(api_token)
+        self._scanner_secrets: list[str] = list(scanner_secrets)
         self.memory_store = memory_store or MemoryStore(
             self.paths.journal_file,
             configured_secrets=scanner_secrets,
@@ -125,6 +131,8 @@ class AgentService:
         if memory_store is not None:
             self.memory_store.add_configured_secrets(scanner_secrets)
         self.scheduler_store = scheduler_store or SchedulerStore(self.paths.journal_file)
+        self._env = dict(env) if env is not None else None
+        self.mcp_bridge = McpToolBridge()
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._task_failures: dict[str, str] = {}
         self._closed = False
@@ -151,6 +159,7 @@ class AgentService:
         self.channel_store = self.channels.store
 
     def add_runtime_secrets(self, secrets: Sequence[str]) -> None:
+        self._scanner_secrets.extend(item for item in secrets if item)
         self.memory_store.add_configured_secrets(secrets)
 
     def _runtime_config(self, persisted: Mapping[str, Any] | None = None) -> RuntimeConfig:
@@ -185,26 +194,39 @@ class AgentService:
                 if isinstance(value.get("memory_snapshot_hash"), str)
                 else None
             ),
+            allowed_tools=(
+                tuple(str(name) for name in value["allowed_tools"] if isinstance(name, str))
+                if isinstance(value.get("allowed_tools"), Sequence)
+                and not isinstance(value.get("allowed_tools"), (str, bytes))
+                else None
+            ),
         )
 
     def _run_tools(self, persisted: Mapping[str, Any] | None) -> ToolRegistry:
         registry = self.tools.clone()
-        if not self.config.memory.enabled or not self.config.memory.tool_enabled:
-            return registry
         value = persisted or {}
-        scope_value = value.get("memory_scope")
-        if not isinstance(scope_value, Mapping):
-            return registry
-        profile_id = scope_value.get("profile_id")
-        subject_key = scope_value.get("subject_key")
-        if not isinstance(profile_id, str) or not isinstance(subject_key, str):
-            return registry
-        memory_tools = MemoryTools(
-            self.memory_store,
-            MemoryScope(profile_id, subject_key),
-        )
-        for entry in memory_tools.entries():
-            registry.register(entry)
+        if self.config.memory.enabled and self.config.memory.tool_enabled:
+            scope_value = value.get("memory_scope")
+            if isinstance(scope_value, Mapping):
+                profile_id = scope_value.get("profile_id")
+                subject_key = scope_value.get("subject_key")
+                if isinstance(profile_id, str) and isinstance(subject_key, str):
+                    memory_tools = MemoryTools(
+                        self.memory_store,
+                        MemoryScope(profile_id, subject_key),
+                    )
+                    for entry in memory_tools.entries():
+                        registry.register(entry)
+        allowed_value = value.get("allowed_tools")
+        if isinstance(allowed_value, Sequence) and not isinstance(
+            allowed_value, (str, bytes)
+        ):
+            allowed = {str(name) for name in allowed_value if isinstance(name, str)}
+            narrowed = ToolRegistry()
+            for tool_name in registry.names():
+                if tool_name in allowed:
+                    narrowed.register(registry.get_entry(tool_name))
+            return narrowed
         return registry
 
     def _runtime(
@@ -250,6 +272,7 @@ class AgentService:
         profile_id: str | None = None,
         subject_key: str | None = None,
         external_key: str | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> RunRecord:
         provider_name = provider or self._default_provider()
         scope = self._resolve_memory_scope(memory_scope, profile_id, subject_key)
@@ -259,6 +282,8 @@ class AgentService:
                 "subject_key": scope.subject_key,
             }
         }
+        if allowed_tools is not None:
+            persisted["allowed_tools"] = [str(name) for name in allowed_tools]
         if self.config.memory.enabled:
             snapshot = self.memory_store.session_snapshot(
                 scope,
@@ -394,47 +419,72 @@ class AgentService:
                     f"{type(exception).__name__}: {exception}"
                 )
 
+    async def _connect_mcp_servers(self) -> None:
+        for spec in self.config.mcp.servers:
+            if not spec.enabled:
+                continue
+            client_config = McpStdioClientConfig(
+                name=spec.name,
+                command=(*spec.command, *spec.args),
+                env_allowlist=spec.env_allowlist,
+                cwd=spec.cwd,
+                timeout_seconds=spec.timeout_seconds,
+                default_safety_class=ToolSafetyClass(spec.default_safety_class),
+                tool_safety_overrides={
+                    tool: ToolSafetyClass(safety)
+                    for tool, safety in spec.tool_safety_overrides.items()
+                },
+            )
+            client = McpStdioClient(client_config, parent_env=self._env)
+            await self.mcp_bridge.register_server_tools(client, self.tools, override=True)
+
     async def startup(self) -> tuple[str, ...]:
-        self.journal.reclaim_expired_leases()
-        resumed: list[str] = []
-        runs = self.journal.list_runs((RunStatus.CREATED, RunStatus.RUNNING))
-        parent_ids = {run.parent_run_id for run in runs if run.parent_run_id}
-        for run in runs:
-            if run.parent_run_id is not None and run.parent_run_id in parent_ids:
-                continue
-            if self._has_active_lease(run.id):
-                self.journal.append_event(
-                    run.id,
-                    "service.recovery_skipped",
-                    {"reason": "run still has an active step lease"},
-                )
-                continue
-            if self._has_uncertain_opaque_step(run.id):
-                self.journal.append_event(
-                    run.id,
-                    "service.recovery_skipped",
-                    {"reason": "uncertain opaque side effect requires operator decision"},
-                )
-                continue
-            if not self._providers_available(run):
-                self.journal.append_event(
-                    run.id,
-                    "service.recovery_skipped",
-                    {"reason": "provider configuration unavailable"},
-                )
-                continue
-            self._schedule(run.id)
-            resumed.append(run.id)
-        self.scheduler_store.recover_stale_runs()
-        if self.config.scheduler.enabled:
-            await self.scheduler.start()
+        scheduler_started = False
         try:
-            await self.channels.startup()
-        except BaseException:
+            await self._connect_mcp_servers()
+            self.journal.reclaim_expired_leases()
+            resumed: list[str] = []
+            runs = self.journal.list_runs((RunStatus.CREATED, RunStatus.RUNNING))
+            parent_ids = {run.parent_run_id for run in runs if run.parent_run_id}
+            for run in runs:
+                if run.parent_run_id is not None and run.parent_run_id in parent_ids:
+                    continue
+                if self._has_active_lease(run.id):
+                    self.journal.append_event(
+                        run.id,
+                        "service.recovery_skipped",
+                        {"reason": "run still has an active step lease"},
+                    )
+                    continue
+                if self._has_uncertain_opaque_step(run.id):
+                    self.journal.append_event(
+                        run.id,
+                        "service.recovery_skipped",
+                        {"reason": "uncertain opaque side effect requires operator decision"},
+                    )
+                    continue
+                if not self._providers_available(run):
+                    self.journal.append_event(
+                        run.id,
+                        "service.recovery_skipped",
+                        {"reason": "provider configuration unavailable"},
+                    )
+                    continue
+                self._schedule(run.id)
+                resumed.append(run.id)
+            self.scheduler_store.recover_stale_runs()
             if self.config.scheduler.enabled:
-                await self.scheduler.close(drain=True)
+                await self.scheduler.start()
+                scheduler_started = True
+            await self.channels.startup()
+            return tuple(resumed)
+        except BaseException:
+            if scheduler_started:
+                with suppress(Exception):
+                    await self.scheduler.close(drain=True)
+            with suppress(Exception):
+                await self.mcp_bridge.close_all()
             raise
-        return tuple(resumed)
 
     def _has_active_lease(self, run_id: str) -> bool:
         return any(
@@ -597,6 +647,18 @@ class AgentService:
     def tool_names(self) -> tuple[str, ...]:
         return self.tools.names()
 
+    def list_skills(self) -> tuple[SkillDefinition, ...]:
+        if not self.config.skills.roots:
+            return ()
+        existing_roots = tuple(root for root in self.config.skills.roots if root.exists())
+        if not existing_roots:
+            return ()
+        return discover_skills(
+            existing_roots,
+            allow_flagged=self.config.skills.allow_flagged,
+            configured_secrets=self._scanner_secrets,
+        )
+
     def background_failures(self) -> Mapping[str, str]:
         failures = dict(self._task_failures)
         scheduler_task = self.scheduler._ticker
@@ -751,6 +813,36 @@ class AgentService:
 
     async def _submit_scheduled(self, payload: JobPayload) -> str:
         request = payload.request
+        skill_fields_present = any(
+            key in request for key in ("skill_name", "skill_path", "skill_sha256")
+        )
+        if self.config.skills.verify_digest_on_run and skill_fields_present:
+            skill_path = request.get("skill_path")
+            skill_sha256 = request.get("skill_sha256")
+            if not isinstance(skill_path, str) or not isinstance(skill_sha256, str):
+                raise ValueError(
+                    "scheduled skill request requires both skill_path and skill_sha256"
+                )
+            resolved_skill = Path(skill_path).expanduser().resolve()
+            if self.config.skills.roots and not any(
+                resolved_skill.is_relative_to(root.resolve())
+                for root in self.config.skills.roots
+            ):
+                raise ValueError(
+                    f"scheduled skill path {skill_path!r} is outside configured skills.roots"
+                )
+            if not verify_skill_digest(resolved_skill, skill_sha256):
+                raise ValueError(
+                    f"scheduled skill digest verification failed for {skill_path!r}"
+                )
+        raw_allowed = request.get("allowed_tools")
+        allowed_tools: tuple[str, ...] | None = (
+            tuple(str(item) for item in raw_allowed if isinstance(item, str))
+            if isinstance(raw_allowed, Sequence)
+            and not isinstance(raw_allowed, (str, bytes))
+            and len(raw_allowed) > 0
+            else None
+        )
         if payload.mode == "single":
             prompt = request.get("prompt")
             if not isinstance(prompt, str):
@@ -778,32 +870,50 @@ class AgentService:
                     if isinstance(request.get("subject_key"), str)
                     else None
                 ),
+                allowed_tools=allowed_tools,
             )
         elif payload.mode == "fanout":
             question = request.get("question")
             workers_value = request.get("workers")
-            verifier = request.get("verifier")
-            synthesizer = request.get("synthesizer")
+            verifier = request.get("verifier") or self.config.verifier
+            synthesizer = request.get("synthesizer") or self.config.synthesizer
+            workers: tuple[WorkerSpec, ...]
+            if (
+                isinstance(workers_value, Sequence)
+                and not isinstance(workers_value, (str, bytes))
+                and len(workers_value) > 0
+            ):
+                workers = tuple(
+                    WorkerSpec(
+                        id=str(worker["id"]),
+                        provider_name=str(worker.get("provider", worker.get("provider_name"))),
+                        role=str(worker["role"]),
+                        instructions=str(
+                            worker.get("instructions", "Research the question and cite evidence.")
+                        ),
+                    )
+                    for worker in workers_value
+                    if isinstance(worker, Mapping)
+                )
+            elif self.config.workers:
+                workers = tuple(
+                    WorkerSpec(
+                        id=f"worker-{index}",
+                        provider_name=template.provider,
+                        role=template.role,
+                        instructions=template.instructions,
+                    )
+                    for index, template in enumerate(self.config.workers, start=1)
+                )
+            else:
+                workers = ()
             if (
                 not isinstance(question, str)
-                or not isinstance(workers_value, Sequence)
-                or isinstance(workers_value, (str, bytes))
+                or not workers
                 or not isinstance(verifier, str)
                 or not isinstance(synthesizer, str)
             ):
                 raise ValueError("scheduled fanout request is invalid")
-            workers = tuple(
-                WorkerSpec(
-                    id=str(worker["id"]),
-                    provider_name=str(worker.get("provider", worker.get("provider_name"))),
-                    role=str(worker["role"]),
-                    instructions=str(
-                        worker.get("instructions", "Research the question and cite evidence.")
-                    ),
-                )
-                for worker in workers_value
-                if isinstance(worker, Mapping)
-            )
             run = await self.submit_fanout(
                 question,
                 workers,
@@ -951,22 +1061,29 @@ class AgentService:
     async def close(self) -> None:
         if self._closed:
             return
-        await self.scheduler.close(drain=True)
-        await self.channels.close()
         self._closed = True
-        tasks = tuple(self._tasks.values())
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        seen: set[int] = set()
-        for provider in self.providers.values():
-            if id(provider) not in seen:
-                seen.add(id(provider))
-                await provider.aclose()
-        self.scheduler_store.close()
-        self.memory_store.close()
-        self.journal.close()
+        try:
+            with suppress(Exception):
+                await self.scheduler.close(drain=True)
+            with suppress(Exception):
+                await self.channels.close()
+            tasks = tuple(self._tasks.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            with suppress(Exception):
+                await self.mcp_bridge.close_all()
+            seen: set[int] = set()
+            for provider in self.providers.values():
+                if id(provider) not in seen:
+                    seen.add(id(provider))
+                    with suppress(Exception):
+                        await provider.aclose()
+        finally:
+            self.scheduler_store.close()
+            self.memory_store.close()
+            self.journal.close()
 
     aclose = close
     list = list_runs

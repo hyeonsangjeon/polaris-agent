@@ -74,9 +74,10 @@ without blind retry.
 
 **Residual risk:** a compromised allowlisted account can exercise remote commands
 and approve effects. Platform/workspace administrators retain their platform
-authority. Message metadata and content enter local state. The v0.2 scheduler
-does not revalidate its explicit outbound delivery target against the inbound
-allowlist; operators must select an allowlisted destination.
+authority. Message metadata and content enter local state. Scheduled Telegram
+and Slack outbound delivery targets are revalidated against the configured
+channel allowlist before entering the outbox; operators still control which
+destinations are allowlisted.
 
 ## Threats and controls
 
@@ -115,6 +116,34 @@ approval-gated by default; durable record of tool arguments and decisions.
 **Residual risk:** a permitted root may contain secrets. An approved shell command
 inherits broad user authority and can escape filesystem-root semantics. Approval
 is a human checkpoint, not validation of command safety.
+
+### Stdio MCP bridges
+
+**Threat:** a local stdio MCP server performs unintended side effects, reads host
+environment secrets, or bypasses run approval and audit controls.
+
+**Controls:** bridged MCP tools fail closed with `OPAQUE_SIDE_EFFECT` by default
+so invocations cross the SQLite approval boundary unless explicitly downgraded;
+child processes receive only an explicit environment-variable name allowlist
+rather than full host environment inheritance or inline secret values; arguments,
+approvals, and receipts are recorded in the SQLite journal.
+
+**Residual risk:** an approved MCP server runs with the host user's OS authority
+and can perform effects outside Polaris's filesystem-root checks. Only configure
+trusted local MCP server binaries.
+
+### `SKILL.md` scheduled workflows
+
+**Threat:** a tampered or malicious `SKILL.md` injects prompt instructions,
+widens tool privileges, or silently changes behavior between scheduled runs.
+
+**Controls:** `SKILL.md` bodies are threat-scanned before execution, pinned by
+SHA-256 hash so unexpected content changes fail closed, and restricted to tool
+narrowing only (a skill can reduce the allowed tool set for a run, never expand
+capabilities beyond daemon policy).
+
+**Residual risk:** pattern-based threat scanning cannot prove natural-language
+instructions benign; review skill files before registering or updating a pin.
 
 ### SSRF and network exfiltration
 
@@ -175,7 +204,7 @@ journal and artifacts can rewrite history. Back up encrypted exports separately.
 **Controls:** lockfiles, Dependabot, CodeQL/dependency review, CI builds,
 checksums, and release provenance attestations.
 
-**Residual risk:** this alpha does not yet promise reproducible builds or signed
+**Residual risk:** this v0.3 beta does not yet promise reproducible builds or signed
 macOS distribution.
 
 ### Resource exhaustion and cost

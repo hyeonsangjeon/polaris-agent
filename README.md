@@ -7,19 +7,25 @@ or recovery boundary.**
 [![CodeQL](https://github.com/hyeonsangjeon/polaris-agent/actions/workflows/codeql.yml/badge.svg)](https://github.com/hyeonsangjeon/polaris-agent/actions/workflows/codeql.yml)
 [![Python 3.11–3.13](https://img.shields.io/badge/python-3.11--3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)](#alpha-limitations)
+[![Status: v0.3 beta](https://img.shields.io/badge/status-v0.3%20beta-0A7EA4.svg)](#beta-limitations)
+[![Telemetry: None](https://img.shields.io/badge/telemetry-none-brightgreen.svg)](#security-boundary)
 
-![Polaris Agent desktop console showing a durable run timeline, budget, and artifacts](docs/assets/desktop-overview.png)
+![Real kill -9 crash recovery and fail-closed approval gate demo](docs/assets/crash-recovery-demo.gif)
 
-Polaris is a local-first harness around Ollama or Microsoft Foundry Model
-Router. The model reasons; explicit filesystem, HTTP, and shell tools are its OS
-hands. A SQLite journal keeps work recoverable, curated memory keeps operator
-context scoped, and durable cron plus allowlisted Telegram/Slack connections
-bring the same approval boundary to unattended work. The CLI and independent
-macOS console remain clients of one local daemon.
+*Recorded live with [`scripts/demo/record_crash_recovery_demo.py`](scripts/demo/record_crash_recovery_demo.py): real `kill -9` termination, SQLite WAL auto-resume without re-running committed steps, and a fail-closed CLI/Telegram approval gate.*
 
-> **Alpha:** use a disposable workspace first. Polaris deliberately stops when an
-> opaque side effect may have happened but cannot be proven.
+Polaris is a local-first harness around Ollama, Apple Silicon MLX loopback
+servers, or Microsoft Foundry Model Router. The model reasons; explicit
+filesystem, HTTP, shell, and fail-closed stdio MCP tools are its OS hands. A
+SQLite WAL journal keeps work recoverable, curated memory keeps operator
+context scoped, and durable cron, `SKILL.md` workflows, plus allowlisted
+Telegram/Slack connections bring the same approval boundary to unattended work.
+The CLI and independent macOS console remain clients of one local daemon.
+
+> **Beta (v0.3):** start with a disposable workspace before pointing Polaris at
+> production files. Polaris still deliberately stops when an opaque side effect
+> may have happened but cannot be proven, and does not claim arbitrary
+> exactly-once execution.
 
 [한국어 요약과 빠른 시작 →](docs/korean/README.md)
 
@@ -117,6 +123,87 @@ server; Polaris does not claim Ollama itself provides fan-out orchestration.
 See [Ollama configuration and probes](docs/providers/ollama.md) and the
 [fan-out example](examples/fanout/README.md).
 
+## 60-second NAS `docker compose up` quickstart
+
+Initialize local state directories, an example config, a private `0600` bearer
+token, and an empty `0600` runtime secrets file, then start the unprivileged,
+read-only container and verify health:
+
+```bash
+./deploy/docker/init-nas.sh
+docker compose -f compose.yaml -f deploy/docker/compose.secrets.yaml up -d
+curl -fsS http://127.0.0.1:8765/health
+```
+
+- **Zero telemetry:** no analytics, crash reports, or usage pings leave the
+  container.
+- **Fail-closed approval firewall:** binds to `127.0.0.1:8765` with bearer-token
+  auth by default and pauses mutating, shell, and external MCP calls for
+  explicit operator approval.
+- **Keep SQLite local:** keep `.polaris-data` (especially `journal.sqlite3`) on
+  local host/container storage—never on SMB or NFS—and mount NAS shares at
+  `/exports` for encrypted backups and exported artifacts. On Linux NAS hosts,
+  export `POLARIS_UID=$(id -u)` and `POLARIS_GID=$(id -g)` before `up -d`.
+
+See [Docker and NAS deployment](deploy/docker/README.md) for custom paths,
+external Ollama overrides, and secrets permissions.
+
+## Ollama & Apple Silicon MLX loopback presets and benchmark harness
+
+List built-in loopback presets for Ollama and Apple Silicon `mlx_lm.server`, or
+bootstrap an MLX configuration directly:
+
+```bash
+uv run polaris presets
+uv run polaris setup --preset mlx-qwen2.5-7b --root "$PWD"
+```
+
+- **Loopback-only `mlx_local` policy:** rejects non-loopback `base_url` values,
+  embedded credentials, query strings, and fragments fail-closed at construction
+  time; sets `trust_env=False` so `HTTP_PROXY`/`HTTPS_PROXY` cannot redirect
+  local inference; and checks `/v1/models` in `polaris doctor`.
+- **Honest local benchmarks:** this repository publishes **zero fabricated or
+  estimated tok/s, latency, or memory numbers**. Measure live Apple Silicon
+  throughput directly on your own machine with
+  [`scripts/benchmarks/bench_local_llm.py`](scripts/benchmarks/bench_local_llm.py)
+  (`--mock-server` is a deterministic synthetic CI self-test only, not real
+  model performance).
+
+See [Local Ollama & Apple Silicon MLX presets and benchmark harness](docs/providers/mlx-benchmark.md),
+[`examples/config.mlx-local.json`](examples/config.mlx-local.json), and
+[`examples/config.ollama-mlx-hybrid.json`](examples/config.ollama-mlx-hybrid.json).
+
+## Fail-closed stdio MCP bridge and `SKILL.md` scheduled workflows
+
+Polaris v0.3 brings external stdio Model Context Protocol (MCP) tools and
+file-backed `SKILL.md` workflows inside the same SQLite journal and approval
+boundary:
+
+- **Stdio MCP bridge (`polaris mcp serve`):** exposes configured root-scoped
+  Polaris tools over stdio while keeping approval decisions disabled unless
+  `--allow-approvals` is explicitly passed. External stdio servers configured
+  under `mcp.servers` receive only an explicit environment-variable allowlist,
+  and every imported tool defaults fail-closed to `opaque_side_effect`—pausing
+  for operator approval before execution and stopping as `uncertain` on crash
+  ambiguity.
+- **Hardened `SKILL.md` workflows:** parsed with stdlib-only YAML-subset
+  frontmatter (no PyYAML dependency), scanned fail-closed by `ThreatScanner` for
+  prompt injection and credentials, pinned by raw-byte SHA-256 verified before
+  scheduled dispatch, and constrained to narrow-only `allowed_tools` scoping
+  without ever widening permissions or bypassing approvals.
+
+```bash
+uv run polaris mcp serve
+uv run polaris skills list --root examples/skills
+uv run polaris skills inspect examples/skills/daily-repo-audit/SKILL.md
+uv run polaris skills run examples/skills/daily-repo-audit/SKILL.md
+uv run polaris skills schedule examples/skills/daily-repo-audit/SKILL.md
+```
+
+See [MCP Bridge and SKILL.md Workflows](docs/mcp-and-skills.md),
+[`examples/skills/daily-repo-audit/SKILL.md`](examples/skills/daily-repo-audit/SKILL.md),
+and [`examples/config.mcp-skills.json`](examples/config.mcp-skills.json).
+
 ## v0.2 harness expansion
 
 The quickstart above remains the shortest Ollama path. Add only the surfaces you
@@ -138,6 +225,8 @@ need:
 
 The desktop console adds Memory, Schedules, and Channels views. Existing durable
 run, Ollama, and Foundry behavior remains compatible.
+
+![Polaris Agent desktop console showing a durable run timeline, budget, and artifacts](docs/assets/desktop-overview.png)
 
 ## Foundry Model Router quickstart
 
@@ -229,23 +318,25 @@ the actual `response.model` returned for every completed call.
 ## Architecture
 
 ```text
-CLI · macOS console · Telegram/Slack adapters
+CLI · macOS console · Telegram/Slack adapters · stdio MCP clients
                      │ authenticated local control
                      ▼
          polarisd: run + approval harness
-           ├─ model loops ───── Ollama / Foundry Router
-           ├─ OS hands ──────── scoped tools
+           ├─ model loops ───── Ollama / MLX loopback / Foundry Router
+           ├─ OS hands ──────── scoped + fail-closed stdio MCP tools
            ├─ curated memory ── frozen run snapshots
-           └─ scheduler ─────── once / interval / cron
+           └─ scheduler ─────── once / interval / cron / SKILL.md
                      │
-             SQLite journal + artifacts
+             SQLite WAL journal + artifacts
 ```
 
 Details: [architecture](docs/architecture.md) ·
 [durability contract](docs/durability.md) ·
 [security boundary](docs/security.md) ·
 [design rationale](docs/design-rationale.md) ·
-[memory](docs/memory.md) · [scheduler](docs/scheduler.md)
+[memory](docs/memory.md) · [scheduler](docs/scheduler.md) ·
+[MCP & skills](docs/mcp-and-skills.md) ·
+[MLX presets & benchmark](docs/providers/mlx-benchmark.md)
 
 Docker Compose is available for NAS-adjacent deployments, but keep the SQLite
 journal on local storage; see [Docker and NAS deployment](deploy/docker/README.md).
@@ -271,11 +362,18 @@ committed; the journal records that warning.
 
 ## Security boundary
 
+- **Zero telemetry:** Polaris sends no analytics, crash reports, or usage pings
+  anywhere.
 - The daemon binds to `127.0.0.1:8765` by default and requires a bearer token.
 - A non-loopback bind requires both `--allow-remote` and a token; add trusted
   network transport controls because Polaris does not terminate TLS.
 - Tool filesystem roots are explicit. Private HTTP access is off by default.
 - Shell is an opaque side effect and requires approval by default.
+- `mlx_local` enforces loopback-only endpoints and disables proxy environment
+  inheritance (`trust_env=False`). External stdio MCP servers receive only an
+  explicit env-name allowlist and default fail-closed to `opaque_side_effect`.
+  `SKILL.md` workflows are threat-scanned, SHA-256 pinned, and limited to
+  narrow-only tool scoping.
 - Provider/channel secrets are read from an owner-only strict runtime file or
   named process environment variables, never embedded in JSON examples. Backups
   exclude credentials, runtime secrets, and the API token.
@@ -286,14 +384,20 @@ committed; the journal records that warning.
 Read the [threat model](docs/security.md) and [security policy](SECURITY.md)
 before exposing the service.
 
-## Alpha limitations
+## Beta limitations
 
-- Interfaces, journal schema, and artifact contracts may change before 1.0.
-- The tested primary desktop path is macOS; the console is not the daemon.
-- Recovery cannot prove the outcome of arbitrary shell commands or remote APIs.
+Polaris v0.3 Beta stabilizes core local-first durability and operator controls,
+while keeping pre-1.0 interfaces and recovery limits explicit:
+
+- Interfaces, journal schema, and artifact contracts may still change before
+  1.0.
+- The tested primary desktop path is macOS; the console is not the daemon, and
+  signed/reproducible desktop packaging is not yet promised.
+- Recovery cannot prove the outcome of arbitrary shell commands, external MCP
+  tools, or remote APIs.
 - Provider retries can duplicate billing across a crash window.
 - Model quality, tool calling, and context capacity depend on the selected local
-  model or Foundry deployment.
+  Ollama/MLX model or Foundry deployment.
 - Fan-out is bounded to eight workers and uses fixed budget allocation.
 - A CLI using `--wait` stays attached while an approval-paused run is
   non-terminal; decide from the desktop or another terminal.
@@ -301,8 +405,9 @@ before exposing the service.
   sandbox.
 - Telegram supports long polling text interactions only; Slack supports one
   workspace through Socket Mode only.
-- Memory threat scanning is defense in depth, not a secret manager or proof that
-  arbitrary content is safe.
+- Memory and `SKILL.md` threat scanning are defense in depth, not a secret
+  manager or proof that arbitrary content is safe; approved shell commands and
+  stdio MCP servers run with the host user's OS authority.
 - CI enforces the repository's lint, type, test, coverage, packaging, and
   documentation quality gates across supported environments.
 
